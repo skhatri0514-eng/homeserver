@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera recorder</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.45 system-ui, sans-serif; max-width: 960px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 1.6rem; }
+  #view { width: 100%; max-height: 65vh; object-fit: contain; background: #111; border-radius: 6px; display: block; }
+  .bar { display: flex; flex-wrap: wrap; gap: 16px; align-items: end; margin: 16px 0 8px; }
+  label { display: grid; gap: 4px; font-size: .9rem; }
+  select, button { font: inherit; padding: 8px 12px; min-height: 42px; }
+  button { border-radius: 6px; cursor: pointer; }
+  #rec { background: #b3261e; color: #fff; border: 0; min-width: 190px; font-variant-numeric: tabular-nums; }
+  #rec.on { background: #333; outline: 2px solid #b3261e; }
+  button:disabled, input:disabled { opacity: .5; cursor: default; }
+  input[type=range] { width: 220px; min-height: 30px; margin: 0; }
+  label.check { display: flex; align-items: center; gap: 8px; min-height: 42px; }
+  label.check input { width: 20px; height: 20px; margin: 0; }
+  .value { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .hint { font-size: .9rem; opacity: .8; margin: 0 0 8px; }
+  #error { color: #c62828; } @media (prefers-color-scheme: dark) { #error { color: #ff8a80; } }
+  li { margin: 6px 0; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<h1>Camera recorder</h1>
+<img id="view" src="/stream" alt="Live camera preview">
+<div class="bar">
+  <label>Resolution <select id="size"></select></label>
+  <label>Frame rate <select id="fps"></select></label>
+  <button id="rec" disabled>Start recording</button>
+</div>
+<div class="bar">
+  <label>
+    <span>Brightness: <span class="value" id="brightness-value"></span></span>
+    <input type="range" id="brightness" min="-64" max="64" step="1">
+  </label>
+  <label class="check"><input type="checkbox" id="auto"> Automatic exposure</label>
+  <label>
+    <span>Exposure time: <span class="value" id="exposure-value"></span></span>
+    <input type="range" id="exposure" min="1" step="1">
+  </label>
+  <button id="reset">Reset picture</button>
+</div>
+<p class="hint" id="hint"></p>
+<div id="info" aria-live="off"></div>
+<div id="message" role="status"></div>
+<div id="error" role="alert"></div>
+<h2>Saved videos</h2>
+<div id="folder"></div>
+<ul id="videos"></ul>
+<script>
+const $ = id => document.getElementById(id);
+let state = null, busy = false, listed = "", actionError = "";
+
+const set = (el, text) => { if (el.textContent !== text) el.textContent = text; };
+function fill(select, values, chosen, label) {
+  const key = values.join();
+  if (select.dataset.key !== key) {
+    select.replaceChildren(...values.map(v => new Option(label(v), v)));
+    select.dataset.key = key;
+  }
+  if (document.activeElement !== select || select.disabled || !busy) select.value = chosen;
+}
+function show(s) {
+  state = s;
+  fill($("size"), Object.keys(s.choices), s.size, v => v.replace("x", " × "));
+  fill($("fps"), s.choices[s.size], s.fps, v => v + " fps");
+  $("size").disabled = $("fps").disabled = s.recording || busy;
+  $("rec").disabled = busy || (!s.ready && !s.recording);
+  $("rec").className = s.recording ? "on" : "";
+  const t = Math.floor(s.seconds);
+  set($("rec"), s.recording
+    ? `Stop and save (${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")})` : "Start recording");
+  set($("info"), `Measured: ${s.measured} fps · Free space: ${s.free_gb} GB`);
+  set($("message"), s.converting ? "Converting to MP4..." : s.message);
+  set($("error"), actionError || s.error);
+  set($("folder"), `On the Pi: ${s.folder}`);
+  showPicture(s);
+  const key = JSON.stringify(s.videos);
+  if (key !== listed) {
+    listed = key;
+    $("videos").replaceChildren(...s.videos.map(v => {
+      const li = document.createElement("li"), a = document.createElement("a");
+      a.href = "/videos/" + encodeURIComponent(v.name);
+      a.textContent = v.name;
+      li.append(a, ` (${v.mb} MB)`);
+      return li;
+    }));
+  }
+}
+async function send(action, data = {}) {
+  busy = true; actionError = ""; if (state) show(state);
+  let next = state;
+  try {
+    const r = await fetch("/api/" + action, { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+    const body = await r.json();
+    if (r.ok) next = body; else actionError = body.error;
+  } catch { actionError = "Can't reach the app on the Pi."; }
+  busy = false; show(next);
+}
+$("size").onchange = () => {
+  const size = $("size").value, rates = state.choices[size];
+  send("settings", { size, fps: rates.includes(state.fps) ? state.fps : rates.find(f => f <= state.fps) });
+};
+$("fps").onchange = () => send("settings", { size: state.size, fps: +$("fps").value });
+$("rec").onclick = () => send(state.recording ? "stop" : "start");
+
+// Picture settings apply while you drag; they may change during recording.
+let pending = {}, timer = null, lastTouched = 0;
+const ms = v => (v / 10).toFixed(1) + " ms";
+function labelPicture() {
+  set($("brightness-value"), $("brightness").value);
+  set($("exposure-value"), $("auto").checked ? "automatic" : ms($("exposure").value));
+  $("exposure").disabled = $("auto").checked;
+}
+function showPicture(s) {
+  const e = $("exposure");
+  e.max = s.max_exposure;
+  // Don't move a control the user is still adjusting.
+  if (Date.now() - lastTouched > 1500 && !timer) {
+    $("brightness").value = s.brightness;
+    $("auto").checked = s.auto_exposure;
+    e.value = s.exposure;
+  }
+  labelPicture();
+  set($("hint"), `Longest exposure at ${s.fps} fps: ${ms(s.max_exposure)}. ` +
+    "The camera always runs at 100 or 120 fps, so it can't expose for longer.");
+}
+function changePicture(data) {
+  lastTouched = Date.now();
+  Object.assign(pending, data);
+  labelPicture();
+  clearTimeout(timer);
+  timer = setTimeout(async () => {
+    const body = pending; pending = {};
+    try {
+      const r = await fetch("/api/picture", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      actionError = r.ok ? "" : (await r.json()).error;
+    } catch { actionError = "Can't reach the app on the Pi."; }
+    timer = null;
+    if (state) set($("error"), actionError || state.error);
+  }, 120);
+}
+$("brightness").oninput = () => changePicture({ brightness: +$("brightness").value });
+$("exposure").oninput = () => changePicture({ exposure: +$("exposure").value });
+$("auto").onchange = () => changePicture({ auto_exposure: $("auto").checked,
+  ...($("auto").checked ? {} : { exposure: +$("exposure").value }) });
+$("reset").onclick = () => {
+  $("brightness").value = 0; $("auto").checked = true;
+  changePicture({ brightness: 0, auto_exposure: true });
+};
+async function poll() {
+  try {
+    const s = await (await fetch("/api/status")).json();
+    if (!busy) show(s);
+  } catch { if (!busy) set($("error"), "Can't reach the app on the Pi."); }
+  setTimeout(poll, 500);
+}
+poll();
+</script>
+</body>
+</html>
